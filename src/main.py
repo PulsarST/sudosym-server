@@ -1,3 +1,4 @@
+from dotenv import load_dotenv
 import asyncio
 import hashlib
 import logging
@@ -44,6 +45,9 @@ USER_SESSION_TOKEN_LENGTH = (USER_SESSION_TOKEN_BYTES * 8 + 5) // 6
 user_bearer = HTTPBearer(auto_error=False)
 
 
+load_dotenv()
+
+
 def get_utc_now() -> datetime:
     return datetime.now(UTC)
 
@@ -51,13 +55,18 @@ def get_utc_now() -> datetime:
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     await init_db()
+    async with async_session_maker() as session:
+        await backfill_bot_chats(session)
     yield
 
 
-DATABASE_URL = os.getenv(
-    "DATABASE_URL",
-    "postgresql+asyncpg://chat_user:super_secret_password@localhost:5432/chat_db",
-)
+POSTGRES_USER = os.getenv("POSTGRES_USER")
+POSTGRES_PASSWORD = os.getenv("POSTGRES_PASSWORD")
+POSTGRES_DB = os.getenv("POSTGRES_DB")
+POSTGRES_HOST = os.getenv("POSTGRES_HOST")
+POSTGRES_PORT = os.getenv("POSTGRES_PORT")
+DATABASE_URL = f"postgresql+asyncpg://{POSTGRES_USER}:{POSTGRES_PASSWORD}@{POSTGRES_HOST}:{POSTGRES_PORT}/{POSTGRES_DB}"
+
 app = FastAPI(title="sudosym", lifespan=lifespan)
 
 
@@ -94,6 +103,13 @@ class BotChatLink(SQLModel, table=True):
     chat_id: UUID = Field(foreign_key="chats.id", primary_key=True)
 
 
+class BotDirectChat(SQLModel, table=True):
+    __tablename__ = "bot_direct_chats"
+
+    bot_id: UUID = Field(foreign_key="bots.id", primary_key=True)
+    chat_id: UUID = Field(foreign_key="chats.id", unique=True)
+
+
 class User(SQLModel, table=True):
     __tablename__ = "users"
 
@@ -112,7 +128,9 @@ class UserSession(SQLModel, table=True):
 
     token_hash: str = Field(primary_key=True, max_length=64)
     user_id: UUID = Field(foreign_key="users.id", ondelete="CASCADE", index=True)
-    expires_at: datetime = Field(sa_column=Column(DateTime(timezone=True), nullable=False))
+    expires_at: datetime = Field(
+        sa_column=Column(DateTime(timezone=True), nullable=False)
+    )
 
 
 class Chat(SQLModel, table=True):
@@ -154,7 +172,9 @@ class Bot(SQLModel, table=True):
     chats: list[Chat] = Relationship(back_populates="bots", link_model=BotChatLink)
 
 
-bot_owner_index = Index("ix_bots_owner_id_username", col(Bot.owner_id), col(Bot.username))
+bot_owner_index = Index(
+    "ix_bots_owner_id_username", col(Bot.owner_id), col(Bot.username)
+)
 
 
 # --- User Schemas ---
@@ -293,6 +313,10 @@ class ChatRead(SQLModel):
     name: str
 
 
+class UserChatRead(ChatRead):
+    bot_id: UUID | None = None
+
+
 class CreateOwnBot(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
@@ -357,7 +381,9 @@ async def update_user(
     session.add(user)
     if "hashed_password" in update_data:
         await session.flush()
-        await session.exec(delete(UserSession).where(col(UserSession.user_id) == user_id))
+        await session.exec(
+            delete(UserSession).where(col(UserSession.user_id) == user_id)
+        )
     await session.commit()
     await session.refresh(user)
     return user
@@ -398,7 +424,12 @@ async def get_chat(session: AsyncSession, chat_id: UUID) -> Chat | None:
 async def get_chats(
     session: AsyncSession, offset: int = 0, limit: int = 100
 ) -> list[Chat]:
-    statement = select(Chat).offset(offset).limit(limit)
+    statement = (
+        select(Chat)
+        .where(col(Chat.id).not_in(select(BotDirectChat.chat_id)))
+        .offset(offset)
+        .limit(limit)
+    )
     result = await session.exec(statement)
     return list(result.all())
 
@@ -505,9 +536,13 @@ async def get_chat_messages(
     message_id = col(Message.id)
     statement = select(Message).where(Message.chat_id == chat_id)
     if after_time is not None and after_id is not None:
-        statement = statement.where(tuple_(sent_at, message_id) > tuple_(after_time, after_id))
+        statement = statement.where(
+            tuple_(sent_at, message_id) > tuple_(after_time, after_id)
+        )
     ordering = (sent_at.desc(), message_id.desc()) if latest else (sent_at, message_id)
-    result = await session.exec(statement.order_by(*ordering).offset(offset).limit(limit))
+    result = await session.exec(
+        statement.order_by(*ordering).offset(offset).limit(limit)
+    )
     messages = list(result.all())
     return messages[::-1] if latest else messages
 
@@ -531,7 +566,50 @@ async def delete_message_from_chat(
     return True
 
 
-async def create_bot(session: AsyncSession, owner_id: UUID, username: str) -> Bot | None:
+async def create_bot_chat(session: AsyncSession, bot: Bot) -> None:
+    chat = Chat(name=bot.username)
+    session.add(chat)
+    await session.flush()
+    session.add_all(
+        [
+            UserChatLink(user_id=bot.owner_id, chat_id=chat.id),
+            BotChatLink(bot_id=bot.id, chat_id=chat.id),
+            BotDirectChat(bot_id=bot.id, chat_id=chat.id),
+        ]
+    )
+
+
+async def backfill_bot_chats(session: AsyncSession) -> None:
+    statement = (
+        select(Bot)
+        .where(col(Bot.id).not_in(select(BotDirectChat.bot_id)))
+        .order_by(col(Bot.id))
+        .with_for_update()
+    )
+    for bot in (await session.exec(statement)).all():
+        # Another worker may have created the chat while this one waited for the lock.
+        if await session.get(BotDirectChat, bot.id) is None:
+            await create_bot_chat(session, bot)
+    await session.commit()
+
+
+async def bot_chat_owner(session: AsyncSession, chat_id: UUID) -> UUID | None:
+    statement = (
+        select(Bot.owner_id)
+        .join(BotDirectChat, col(BotDirectChat.bot_id) == col(Bot.id))
+        .where(BotDirectChat.chat_id == chat_id)
+    )
+    return (await session.exec(statement)).one_or_none()
+
+
+async def require_regular_chat(session: AsyncSession, chat_id: UUID) -> None:
+    if await bot_chat_owner(session, chat_id) is not None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+
+
+async def create_bot(
+    session: AsyncSession, owner_id: UUID, username: str
+) -> Bot | None:
     bot = Bot(owner_id=owner_id, username=username)
     statement = (
         insert(Bot)
@@ -540,6 +618,8 @@ async def create_bot(session: AsyncSession, owner_id: UUID, username: str) -> Bo
         .returning(Bot)
     )
     created = (await session.exec(statement)).scalar_one_or_none()
+    if created is not None:
+        await create_bot_chat(session, created)
     await session.commit()
     return created
 
@@ -645,7 +725,10 @@ class ConnectionManager:
         if not connections:
             return
         stalled = await asyncio.gather(
-            *(self._deliver(chat_id, connection, message_data) for connection in connections)
+            *(
+                self._deliver(chat_id, connection, message_data)
+                for connection in connections
+            )
         )
         # Завершаем обработчики после того, как рассылка остальным уже закончилась.
         for scope in stalled:
@@ -659,7 +742,7 @@ class ConnectionManager:
             async with asyncio.timeout(WS_SEND_TIMEOUT):
                 await connection.send_json(message_data)
             return None
-        except (WebSocketDisconnect, WebSocketDisconnected):
+        except WebSocketDisconnect, WebSocketDisconnected:
             self.disconnect(chat_id, connection)
             return None
         except TimeoutError:
@@ -677,7 +760,7 @@ class ConnectionManager:
                     code=status.WS_1013_TRY_AGAIN_LATER,
                     reason="Message delivery failed",
                 )
-        except (TimeoutError, RuntimeError, OSError, WebSocketDisconnect):
+        except TimeoutError, RuntimeError, OSError, WebSocketDisconnect:
             # Если кадр Close не ушёл, выход из ASGI-обработчика закроет транспорт.
             return scope
         return None
@@ -705,6 +788,19 @@ async def chat_websocket(
     chat_id: UUID,
     user_id: UUID = Query(...),
 ):
+    async with async_session_maker() as session:
+        owner_id = await bot_chat_owner(session, chat_id)
+        if owner_id is not None:
+            scheme, _, token = websocket.headers.get("authorization", "").partition(" ")
+            authenticated_id = (
+                await find_session_user_id(session, token)
+                if scheme.lower() == "bearer"
+                else None
+            )
+            if authenticated_id != owner_id or user_id != owner_id:
+                await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+                return
+
     if not await is_user_in_chat(chat_id, user_id):
         await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
         return
@@ -775,7 +871,7 @@ async def serve_chat_socket(
             while True:
                 try:
                     raw_data = await websocket.receive_json()
-                except (JSONDecodeError, KeyError):
+                except JSONDecodeError, KeyError:
                     await websocket.send_json(
                         {"action": "error", "message": "Expected a JSON text message"}
                     )
@@ -807,7 +903,7 @@ async def serve_chat_socket(
                         message = await apply_ws_message(
                             event, target_chat_id, owner_id, is_bot
                         )
-                except (DBAPIError, PoolTimeoutError, OSError):
+                except DBAPIError, PoolTimeoutError, OSError:
                     logger.exception(
                         "WebSocket message operation failed in chat %s", target_chat_id
                     )
@@ -820,7 +916,7 @@ async def serve_chat_socket(
                     await websocket.send_json(message)
                 else:
                     await manager.broadcast(target_chat_id, message)
-        except (WebSocketDisconnect, WebSocketDisconnected):
+        except WebSocketDisconnect, WebSocketDisconnected:
             pass
         finally:
             manager.connection_scopes.pop(websocket, None)
@@ -858,21 +954,33 @@ def user_token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
 
-async def require_current_user_id(
+async def find_session_user_id(session: AsyncSession, token: str) -> UUID | None:
+    if len(token) != USER_SESSION_TOKEN_LENGTH:
+        return None
+    statement = select(UserSession.user_id).where(
+        UserSession.token_hash == user_token_hash(token),
+        col(UserSession.expires_at) > get_utc_now(),
+    )
+    return (await session.exec(statement)).one_or_none()
+
+
+async def optional_current_user_id(
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(user_bearer)],
     session: AsyncSession = Depends(get_session),
+) -> UUID | None:
+    if credentials is None:
+        return None
+    return await find_session_user_id(session, credentials.credentials)
+
+
+OptionalUserId = Annotated[UUID | None, Depends(optional_current_user_id)]
+
+
+def require_current_user_id(
+    user_id: OptionalUserId,
 ) -> UUID:
-    if (
-        credentials is not None
-        and len(credentials.credentials) == USER_SESSION_TOKEN_LENGTH
-    ):
-        statement = select(UserSession.user_id).where(
-            UserSession.token_hash == user_token_hash(credentials.credentials),
-            col(UserSession.expires_at) > get_utc_now(),
-        )
-        user_id = (await session.exec(statement)).one_or_none()
-        if user_id is not None:
-            return user_id
+    if user_id is not None:
+        return user_id
 
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -958,12 +1066,32 @@ async def api_get_user_by_username(
     return user
 
 
-@router.get("/{user_id}/chats", response_model=list[ChatRead])
-async def api_user_chats(user_id: UUID, session: AsyncSession = Depends(get_session)):
-    user = await get_user(session, user_id)
+@router.get(
+    "/{user_id}/chats",
+    response_model=list[UserChatRead],
+    response_model_exclude_none=True,
+)
+async def api_user_chats(
+    user_id: UUID,
+    current_user_id: OptionalUserId,
+    session: AsyncSession = Depends(get_session),
+):
+    user = await session.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
-    return user.chats
+    statement = (
+        select(Chat.id, Chat.name, BotDirectChat.bot_id)
+        .join(UserChatLink, col(UserChatLink.chat_id) == col(Chat.id))
+        .outerjoin(BotDirectChat, col(BotDirectChat.chat_id) == col(Chat.id))
+        .where(UserChatLink.user_id == user_id)
+        .order_by(col(Chat.name), col(Chat.id))
+    )
+    if current_user_id != user_id:
+        statement = statement.where(col(BotDirectChat.bot_id).is_(None))
+    return [
+        UserChatRead(id=chat_id, name=name, bot_id=bot_id)
+        for chat_id, name, bot_id in await session.exec(statement)
+    ]
 
 
 @router.post("/", response_model=UserRead, status_code=status.HTTP_201_CREATED)
@@ -1054,6 +1182,7 @@ async def api_get_chats(
 
 @chat_router.get("/{chat_id}", response_model=ChatRead)
 async def api_get_chat(chat_id: UUID, session: AsyncSession = Depends(get_session)):
+    await require_regular_chat(session, chat_id)
     chat = await get_chat(session, chat_id)
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
@@ -1066,6 +1195,7 @@ async def api_update_chat(
     data: UpdateChat,
     session: AsyncSession = Depends(get_session),
 ):
+    await require_regular_chat(session, chat_id)
     chat = await update_chat(session, chat_id, data)
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
@@ -1074,6 +1204,7 @@ async def api_update_chat(
 
 @chat_router.delete("/{chat_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def api_delete_chat(chat_id: UUID, session: AsyncSession = Depends(get_session)):
+    await require_regular_chat(session, chat_id)
     is_deleted = await delete_chat(session, DeleteChat(id=chat_id))
     if not is_deleted:
         raise HTTPException(status_code=404, detail="Chat not found")
@@ -1088,6 +1219,7 @@ async def api_add_user_to_chat(
     user_id: UUID,
     session: AsyncSession = Depends(get_session),
 ):
+    await require_regular_chat(session, chat_id)
     try:
         await add_user_to_chat(session, chat_id, user_id)
         return {"status": "added", "chat_id": chat_id, "user_id": user_id}
@@ -1107,6 +1239,7 @@ async def api_remove_user_from_chat(
     user_id: UUID,
     session: AsyncSession = Depends(get_session),
 ):
+    await require_regular_chat(session, chat_id)
     is_removed = await delete_user_from_chat(
         session, DeleteUserFromChat(chat_id=chat_id, user_id=user_id)
     )
@@ -1123,6 +1256,7 @@ message_router = APIRouter(prefix="/messages", tags=["Messages"])
 async def api_create_message(
     data: CreateMessage, session: AsyncSession = Depends(get_session)
 ):
+    await require_regular_chat(session, data.chat_id)
     try:
         return await create_message(session, data)
     except IntegrityError:
@@ -1133,6 +1267,7 @@ async def api_create_message(
 @message_router.get("/chat/{chat_id}", response_model=list[MessageRead])
 async def api_get_chat_messages(
     chat_id: UUID,
+    current_user_id: OptionalUserId,
     offset: int = 0,
     limit: int = 50,
     latest: bool = False,
@@ -1140,8 +1275,13 @@ async def api_get_chat_messages(
     after_id: UUID | None = None,
     session: AsyncSession = Depends(get_session),
 ):
+    owner_id = await bot_chat_owner(session, chat_id)
+    if owner_id is not None and current_user_id != owner_id:
+        raise HTTPException(status_code=404, detail="Chat not found")
     if (after_time is None) != (after_id is None):
-        raise HTTPException(status_code=422, detail="after_time and after_id must be used together")
+        raise HTTPException(
+            status_code=422, detail="after_time and after_id must be used together"
+        )
     return await get_chat_messages(
         session,
         chat_id=chat_id,
@@ -1159,6 +1299,7 @@ async def api_update_message(
     user_id: UUID = Query(..., description="ID автора сообщения"),
     session: AsyncSession = Depends(get_session),
 ):
+    await require_regular_chat(session, data.chat_id)
     msg = await update_message(session, data, user_id=user_id)
     if not msg:
         raise HTTPException(
@@ -1173,6 +1314,7 @@ async def api_delete_message(
     user_id: UUID = Query(..., description="ID автора сообщения"),
     session: AsyncSession = Depends(get_session),
 ):
+    await require_regular_chat(session, data.chat_id)
     is_deleted = await delete_message_from_chat(session, data, user_id=user_id)
     if not is_deleted:
         raise HTTPException(
@@ -1223,6 +1365,7 @@ async def api_add_bot_to_chat(
     chat_id: UUID,
     session: AsyncSession = Depends(get_session),
 ):
+    await require_regular_chat(session, chat_id)
     try:
         await add_bot_to_chat(session, chat_id=chat_id, bot_id=bot_id)
         # Если бот сейчас онлайн по WS — сразу подписываем его на новый чат
@@ -1242,6 +1385,7 @@ async def api_remove_bot_from_chat(
     chat_id: UUID,
     session: AsyncSession = Depends(get_session),
 ):
+    await require_regular_chat(session, chat_id)
     removed = await remove_bot_from_chat(session, chat_id=chat_id, bot_id=bot_id)
     if not removed:
         raise HTTPException(status_code=404, detail="Bot is not in this chat")
